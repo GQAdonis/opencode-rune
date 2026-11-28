@@ -167,6 +167,8 @@ fn read_property(head: &str, rest: &[&str]) -> Option<Property> {
 const PROP: TextStyle = UI.lh(20.0);
 /// `dd[data-code]`: a nested map or list in the monospace font at 12 px.
 const PROP_CODE: TextStyle = TextStyle::new(12.0, 440.0).mono().lh(20.0);
+/// The keys' column at its widest.
+const KEY_MAX: f32 = 240.0;
 
 /// The frontmatter's properties above the text (`ArtifactProperties`): muted keys beside their
 /// values, a `border-muted` rule 20 below and 28 of room before the text. Frontmatter of more
@@ -176,13 +178,14 @@ pub fn view<H: FilesHost + 'static>(p: &Pal, sid: &str, path: &str, all: &[Prope
     let list = if cut { &all[..6] } else { all };
     // `grid-template-columns: minmax(0, max-content) minmax(0, 1fr)`: the keys' column is as wide
     // as the widest key, narrowing only when the row has no room.
-    let key_w = list.iter().map(|e| rune::text::measure(&e.key, &[], PROP, None).0.ceil()).fold(0.0, f32::max);
+    // Capped, so one long key can't crush every value to a sliver.
+    let key_w = list.iter().map(|e| rune::text::measure(&e.key, &[], PROP, None).0.ceil()).fold(0.0, f32::max).min(KEY_MAX);
     let rows = list.iter().map(|e| {
         row()
             .w_full()
             .items_start()
             .gap(24.0)
-            .child(text(e.key.clone()).font(PROP).color(p.muted).wrap_anywhere().w(key_w).shrink())
+            .child(text(e.key.clone()).font(PROP).color(p.muted).wrap_anywhere().w(key_w).shrink().min_w(0.0))
             .child(
                 text(e.value.clone())
                     .font(if e.code { PROP_CODE } else { PROP })
@@ -209,6 +212,8 @@ pub fn view<H: FilesHost + 'static>(p: &Pal, sid: &str, path: &str, all: &[Prope
         out = out.child(
             row()
                 .key("artifact-properties-more")
+                // A `<button>` in a block: as wide as its words, not the column.
+                .self_start()
                 .role("button")
                 .label(words.clone())
                 .mt(10.0)
