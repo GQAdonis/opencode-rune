@@ -78,14 +78,26 @@ impl PreviewMode {
     }
 }
 
+/// How much of a long frontmatter shows (`artifact-view.tsx` `ArtifactProperties`' `expanded`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PropertiesShown {
+    /// The first six entries of a frontmatter of more than eight, with "Show all" under them.
+    #[default]
+    First,
+    /// Every entry, once the reader asked for them.
+    All,
+}
+
 /// A Markdown file's view: rendered or source, and its matches in the rendered text.
 #[derive(Default)]
 pub struct MdView {
     /// Kit's pick, rendered (`Preview`) or source (`Source`); `Auto` is rendered up to [`RENDER_LIMIT`].
     pub mode: PreviewMode,
     applied: String,
+    /// Matches in the rendered body (`frontmatter::split`'s `body`), not the file's text.
     pub matches: Vec<Vec<Range<usize>>>,
     pub active: usize,
+    pub properties: PropertiesShown,
 }
 
 fn ext(path: &str) -> Option<String> {
@@ -237,6 +249,7 @@ pub fn rendered<H: FilesHost + 'static>(
     let find = view.filter(|_| doc.find_open());
     let active = find.map(|v| v.active);
     let find_ver = find.map(|v| (v.applied.clone(), v.matches.len(), v.active));
+    let shown = view.map_or_else(PropertiesShown::default, |v| v.properties);
     let (sid_link, path_link) = (sid.to_owned(), path.to_owned());
     let base = std::rc::Rc::new(opencode_kit::path::parent(path).to_owned());
     // Inline code naming a file there is a link to it, in `text-code-path` (`markdown.css`).
@@ -247,9 +260,10 @@ pub fn rendered<H: FilesHost + 'static>(
     );
     let body = memo(
         format!("md-body-{sid}-{path}"),
-        (doc.keys_rev, doc.rev, p.theme, p.generation, p.dark, opencode_i18n::locale().id(), find_ver, paths.map(|c| c.rev)),
+        (doc.keys_rev, doc.rev, p.theme, p.generation, p.dark, opencode_i18n::locale().id(), find_ver, paths.map(|c| c.rev), shown),
         || {
-            let src = doc.text();
+            let split = crate::frontmatter::split(doc.text());
+            let src: &str = &split.body;
             let marks: Vec<(&[Range<usize>], rune_kit::Highlight)> = find
                 .map(|v| {
                     v.matches
@@ -259,7 +273,7 @@ pub fn rendered<H: FilesHost + 'static>(
                         .collect()
                 })
                 .unwrap_or_default();
-            Markdown::new(src)
+            let text = Markdown::new(src)
                 // Outside the timeline, so not its selection colour (`quote-highlight.css`).
                 .style(markdown_style(p, p.text, READ_W).selection(p.selection))
                 .highlights(marks)
@@ -278,7 +292,11 @@ pub fn rendered<H: FilesHost + 'static>(
                     let found = found.clone();
                     move |code| found.contains(code).then(|| code.to_owned())
                 })
-                .build(kit(p))
+                .build(kit(p));
+            match &split.properties {
+                Some(list) => col().w_full().child(crate::frontmatter::view::<H>(p, sid, path, list, shown)).child(text),
+                None => text,
+            }
         },
     );
     let key = scroll_key(sid, path);
@@ -308,13 +326,13 @@ pub fn rendered<H: FilesHost + 'static>(
         // keeps the 8 pt gutter beside the sheet whether or not the document overflows.
         return opencode_ui::scroller::scroller(key).stable_gutter().build::<H>(
             p,
-            col().w_full().grow(1.0).min_h(0.0).fill(p.layer1),
+            col().w_full().grow(1.0).min_h(0.0).fill(p.layer1).scroll_fade(top_fade()),
             col().w_full().px(gutter).pt(1.0).pb(foot).child(sheet),
         );
     }
     opencode_ui::scroller::scroller(key).build::<H>(
         p,
-        col().w_full().grow(1.0).min_h(0.0).fill(p.bg_base),
+        col().w_full().grow(1.0).min_h(0.0).fill(p.bg_base).scroll_fade(top_fade()),
         col()
             .w_full()
             .items_center()
@@ -323,6 +341,14 @@ pub fn rendered<H: FilesHost + 'static>(
             .pb(48.0)
             .child(body.w_full().max_w(READ_W)),
     )
+}
+
+/// The rendered file's top edge: text scrolled up under the toolbar fades out over 20 pt rather
+/// than cutting off, at nothing while the file is at its top, so the sheet's top edge stays sharp
+/// there. The bottom keeps its hard edge (a zero-width end fade). Desktop's document scrollport
+/// clips its top hard (`document-surface.css`); Rune fades it, as its timeline does under a header.
+fn top_fade() -> rune::ScrollFade {
+    rune::ScrollFade::strength(20.0).with_end(rune::ScrollFade::strength(0.0))
 }
 
 /// Switches `path` between rendered and source.
@@ -417,7 +443,8 @@ pub fn sync_rendered_find(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &
         return false;
     }
     let fold = rune_kit::search::Fold::for_language(opencode_i18n::locale().tag());
-    v.matches = rune_kit::markdown::find(doc.text(), &q, Case::Folded(fold));
+    // The rendered body's offsets, which the highlights in [`rendered`] are given in.
+    v.matches = rune_kit::markdown::find(&crate::frontmatter::split(doc.text()).body, &q, Case::Folded(fold));
     v.applied = q;
     v.active = 0;
     // A new query lands its first match at once, however far down it is
@@ -469,7 +496,9 @@ pub fn scroll_to_heading(host: &mut dyn FilesHost, sid: &str, path: &str, anchor
     let want = slug(anchor);
     let info = host.files().sessions.get(sid).and_then(|ws| {
         let doc = ws.docs.get(path)?;
-        let at = headings(doc.text()).into_iter().find(|(_, s)| *s == want).map(|(at, _)| at)?;
+        // Past the frontmatter, whose `#` comments aren't headings.
+        let rest = crate::frontmatter::split(doc.text()).rest;
+        let at = headings(&doc.text()[rest..]).into_iter().find(|(_, s)| *s == want).map(|(at, _)| at + rest)?;
         Some((shows_rendered(ws, path), at))
     });
     let Some((rendered, at)) = info else { return };
