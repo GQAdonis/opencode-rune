@@ -125,7 +125,8 @@ pub fn dialog<H: SwitcherHost + 'static>(s: &H, p: &Pal, w: f32, max_h: f32) -> 
     let fulltext = host.palette_fulltext_rows();
     // Use the row already ranked for this frame; polling just to rediscover it used to run the
     // entire search a second time. Asked once per lit row (`prefetch`), not on every view.
-    if let Some(id) = lit_key.as_deref().and_then(|key| key.strip_prefix("session:")) {
+    // A session on this window's server only: another server's isn't this one's to load.
+    if let Some(Action::Session(id)) = lit_key.as_deref().and_then(|key| rows.iter().find(|e| e.key == key)).map(|e| &e.action) {
         crate::prefetch(host, id);
     }
     let placeholder = dialog_placeholder(host);

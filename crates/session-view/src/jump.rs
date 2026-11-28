@@ -72,32 +72,75 @@ pub struct Ends {
 }
 
 /// Jump to latest's fade and rise for one session. Crossing the threshold moves these alone
-/// ([`far`]), so showing or hiding the button builds no view. A live offset moves on one curve
-/// whichever way it goes, so the rise is split over two layers: `rise_in` moves only as it
-/// shows (the in curve), `rise_out` only as it hides (the out curve); shown, they sum to 0,
-/// hidden, to the rise.
+/// ([`far`]), so showing or hiding the button builds none of the timeline. A live offset moves
+/// on one curve whichever way it goes, so the rise is split over two layers: `rise_in` moves
+/// as it shows (the in curve), `rise_out` as it hides (the out curve). At rest they stand at
+/// this state's place, `[0, 0]` and `[0, 0]` shown, `[0, 0]` and `[0, rise]` hidden, so
+/// crossing again and again never drifts. A crossing while the last move still runs sends that
+/// layer back, so the button turns where it is instead of bouncing between two curves.
 #[derive(Clone)]
 struct Look {
     fade: Live<f32>,
     rise_in: Live<[f32; 2]>,
     rise_out: Live<[f32; 2]>,
+    moved: std::rc::Rc<std::cell::Cell<Moved>>,
+}
+
+/// The last move a [`Look`] made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Moved {
+    shown: bool,
+    rise: f32,
+    /// When it started, on the host's clock (seconds).
+    at: f64,
+    /// Whether it moved `rise_in`, not `rise_out`.
+    by_in: bool,
 }
 
 impl Look {
     fn new(shown: bool, rise: f32) -> Self {
-        let look = Self { fade: Live::new(0.0), rise_in: Live::new([0.0; 2]), rise_out: Live::new([0.0; 2]) };
-        look.show(shown, rise);
-        look
+        Self {
+            fade: Live::new(if shown { 1.0 } else { 0.0 }),
+            rise_in: Live::new([0.0; 2]),
+            rise_out: Live::new([0.0, if shown { 0.0 } else { rise }]),
+            moved: std::rc::Rc::new(std::cell::Cell::new(Moved { shown, rise, at: f64::NEG_INFINITY, by_in: false })),
+        }
     }
 
-    /// Moves to shown or hidden, `rise` points below where it shows; one already there stays.
-    fn show(&self, shown: bool, rise: f32) {
-        self.fade.set(if shown { 1.0 } else { 0.0 });
-        if shown {
-            self.rise_in.set([0.0, -self.rise_out.get()[1]]);
-        } else {
-            self.rise_out.set([0.0, rise - self.rise_in.get()[1]]);
+    /// Moves to shown or hidden at `now`, `rise` points below where it shows; one already there
+    /// stays. `settle`: the seconds the longer curve takes, after which both layers are at rest.
+    /// Under reduced motion it lands at once, with no fade and no rise.
+    fn show(&self, shown: bool, rise: f32, reduced: bool, now: f64, settle: f64) {
+        let was = self.moved.get();
+        if reduced {
+            self.fade.snap(if shown { 1.0 } else { 0.0 });
+            self.rise_in.snap([0.0; 2]);
+            self.rise_out.snap([0.0; 2]);
+            self.moved.set(Moved { shown, rise: 0.0, at: f64::NEG_INFINITY, by_in: false });
+            return;
         }
+        let settled = now - was.at >= settle;
+        if shown == was.shown && (rise == was.rise || !settled) {
+            return;
+        }
+        if settled {
+            // At rest, nothing on screen moves: put both layers back on this state's place.
+            let rest = |live: &Live<[f32; 2]>, at: [f32; 2]| {
+                if live.get() != at { live.snap(at); }
+            };
+            rest(&self.rise_in, [0.0; 2]);
+            rest(&self.rise_out, [0.0, if was.shown { 0.0 } else { rise }]);
+        }
+        if shown == was.shown {
+            self.moved.set(Moved { rise, ..was });
+            return;
+        }
+        self.fade.set(if shown { 1.0 } else { 0.0 });
+        // The layer that moves lands the pair on this state's offset; the other stays at rest.
+        let by_in = if settled { shown } else { was.by_in };
+        let (layer, other) = if by_in { (&self.rise_in, &self.rise_out) } else { (&self.rise_out, &self.rise_in) };
+        layer.set([0.0, if shown { 0.0 } else { rise } - other.get()[1]]);
+        self.moved.set(Moved { shown, rise, at: now, by_in });
     }
 }
 
@@ -126,13 +169,11 @@ impl Ends {
     /// Bounds scroll/recall state to active sessions plus up to `max_closed` closed sessions so
     /// Undo Close Tab (⇧⌘T) preserves scroll position without unbounded growth.
     pub fn retain_bounded(&mut self, keep: &dyn Fn(&str) -> bool, max_closed: usize) {
-        let mut closed: Vec<String> = self
-            .follow
-            .keys()
-            .chain(self.saved.keys())
-            .filter(|id| !keep(id))
-            .cloned()
-            .collect();
+        // Every map that holds a session, so a closed one that followed its end (in `looks`,
+        // `held` and `recall`, never `follow`) is pruned too.
+        let mut closed: Vec<String> = self.follow.keys().chain(self.saved.keys()).filter(|id| !keep(id)).cloned().collect();
+        closed.extend(self.looks.borrow().keys().chain(self.held.borrow().keys()).filter(|id| !keep(id)).cloned());
+        closed.extend(self.recall.sessions().into_iter().filter(|id| !keep(id)));
         closed.sort();
         closed.dedup();
         if closed.len() <= max_closed {
@@ -290,24 +331,30 @@ fn rise<S: TimelineHost>(s: &S) -> f32 {
     if s.reduced_motion() { 0.0 } else { s.knobs().get(&crate::knobs::JUMP_RISE) }
 }
 
+/// Moves session `id`'s button to `shown` through its [`Look`], if it's drawn.
+fn show_look<S: TimelineHost>(s: &S, id: &str, shown: bool) {
+    let settle = s.knobs().get(&crate::knobs::JUMP_IN).max(s.knobs().get(&crate::knobs::JUMP_OUT)) as f64;
+    if let Some(look) = s.ends().looks.borrow().get(id) {
+        look.show(shown, rise(s), s.reduced_motion(), s.clock(), settle);
+    }
+}
+
 /// Records whether session `id`'s timeline stands far enough up to show the button, and shows
-/// or hides it through its [`Look`]. That builds no view: what else reads `far` reads it at the
-/// next commit (the button's Tab stop and accessibility, [`over_scroll`]). Only a report that
-/// lands before `AtEnd(false)` and so stops the timeline following its end builds one, for
-/// the composer and disclosures that read [`Ends::at_end`].
+/// or hides it through its [`Look`]. Showing or hiding builds the view around the timeline
+/// again, so the button's Tab stop and accessibility follow at once ([`over_scroll`]); the
+/// timeline's own region reads no `far` and is reused. A report that stops the timeline
+/// following its end builds too, for the composer and disclosures that read [`Ends::at_end`].
 fn far<S: TimelineHost>(id: &str) -> impl Fn(&mut S, bool) -> bool + 'static {
     let id = id.to_owned();
     move |s: &mut S, far| {
         if !s.ends().moves(&id, Event::Far(far)) {
             return false;
         }
-        let was_at_end = s.ends().at_end(&id);
+        let (was_at_end, was_far) = (s.ends().at_end(&id), s.ends().far(&id));
         s.ends_mut().set_far(&id, far);
         let shown = s.ends().far(&id);
-        if let Some(look) = s.ends().looks.borrow().get(&id) {
-            look.show(shown, rise(s));
-        }
-        s.ends().at_end(&id) != was_at_end
+        show_look(s, &id, shown);
+        shown != was_far || s.ends().at_end(&id) != was_at_end
     }
 }
 
@@ -389,7 +436,7 @@ pub fn over_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, p
     // Timeline knobs: 0.15 s in, 0.11 s out, rising 4 pt as it shows (`translate-y-1`).
     let (enter, leave) = (crate::knobs::jump(s.knobs(), true), crate::knobs::jump(s.knobs(), false));
     let look = s.ends().looks.borrow_mut().entry(id.to_owned()).or_insert_with(|| Look::new(shown, rise(s))).clone();
-    look.show(shown, rise(s));
+    show_look(s, id, shown);
     let target = format!("scroll-{id}");
     let session = id.to_owned();
     let mut button = face(p, s.knobs().get(&crate::knobs::CAPSULE_RADIUS))
@@ -412,9 +459,9 @@ pub fn over_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, p
                 s.focus_composer(tx);
             }
         });
-    // Hidden when this view was built, it leaves the Tab order and the accessibility tree
-    // (`inert`). Not `El::inert`: shown again by its `Look` with no view between, an inert
-    // button would take no press. A drawn-out button takes no pointer press already.
+    // Hidden, it leaves the Tab order and the accessibility tree (`inert`); [`far`] builds this
+    // view again whenever it shows or hides. Not `El::inert`, which would also take the press
+    // from a button fading back in. A drawn-out button takes no pointer press already.
     if !shown {
         button = button.focusable(false).a11y_hidden();
     }

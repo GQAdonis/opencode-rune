@@ -5,7 +5,7 @@
 //! no cost to a scroll (`El::drawn_rect_into`, `El::on_visible_rows`). The place is the first
 //! row showing under the viewport's top and how far above that top it starts, so what lands
 //! below it while you're away doesn't move what you were reading.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -17,10 +17,18 @@ pub struct Recall {
     marks: RefCell<HashMap<String, Rc<Marks>>>,
 }
 
+/// How many row handles a timeline keeps once it grows past [`ROWS_MAX`]: the newest it drew.
+const ROWS_KEPT: usize = 256;
+/// The row handles a timeline holds before it lets the oldest go.
+const ROWS_MAX: usize = 2 * ROWS_KEPT;
+
 /// One timeline's last drawn frame.
 pub struct Marks {
     view: Live<[f32; 4]>,
-    rows: RefCell<HashMap<String, Live<[f32; 4]>>>,
+    /// Each row's drawn rect, and when it was last built or shown (`touched`), so the rows a
+    /// virtual list still mounts above and below the viewport keep theirs.
+    rows: RefCell<HashMap<String, (Live<[f32; 4]>, u64)>>,
+    touched: Cell<u64>,
     visible: RefCell<Vec<String>>,
 }
 
@@ -29,6 +37,7 @@ impl Recall {
         self.marks.borrow_mut().entry(session.to_owned()).or_insert_with(|| Rc::new(Marks {
             view: Live::new([0.0; 4]),
             rows: RefCell::default(),
+            touched: Cell::new(0),
             visible: RefCell::default(),
         })).clone()
     }
@@ -51,13 +60,18 @@ impl Recall {
         if h <= 0.0 { return None; }
         let rows = marks.rows.borrow();
         marks.visible.borrow().iter().find_map(|key| {
-            let [_, y, _, h] = rows.get(key)?.get();
+            let [_, y, _, h] = rows.get(key)?.0.get();
             (h > 0.0 && y + h > top + 0.5).then(|| (key.clone(), y, top))
         })
     }
 
     pub fn forget(&self, session: &str) {
         self.marks.borrow_mut().remove(session);
+    }
+
+    /// The sessions with a drawn timeline.
+    pub fn sessions(&self) -> Vec<String> {
+        self.marks.borrow().keys().cloned().collect()
     }
 
     pub fn retain(&self, keep: &dyn Fn(&str) -> bool) {
@@ -71,12 +85,20 @@ impl Marks {
     }
 
     pub fn row(&self, key: &str, el: El) -> El {
+        let at = self.touch();
         let mut rows = self.rows.borrow_mut();
         // A row drawn before keeps its handle; only a new one copies its key.
-        if let Some(live) = rows.get(key) {
+        if let Some((live, when)) = rows.get_mut(key) {
+            *when = at;
             return el.drawn_rect_into(live);
         }
-        el.drawn_rect_into(rows.entry(key.to_owned()).or_insert_with(|| Live::new([0.0; 4])))
+        el.drawn_rect_into(&rows.entry(key.to_owned()).or_insert_with(|| (Live::new([0.0; 4]), at)).0)
+    }
+
+    fn touch(&self) -> u64 {
+        let at = self.touched.get() + 1;
+        self.touched.set(at);
+        at
     }
 
     /// The keys of the rows the last drawn frame showed.
@@ -92,11 +114,20 @@ impl Marks {
         }
         visible.clear();
         visible.extend(keys.map(str::to_owned));
-        // Drop scrolled-off row rect handles in long sessions once the map grows large.
+        let at = self.touch();
         let mut rows = self.rows.borrow_mut();
-        if rows.len() > 256 {
+        for key in visible.iter() {
+            if let Some((_, when)) = rows.get_mut(key) { *when = at; }
+        }
+        // A long session lets go of the rows it drew longest ago, never one showing or one
+        // mounted since: the newest `ROWS_KEPT` stay, so scrolling into overscan still reads them.
+        if rows.len() > ROWS_MAX {
+            let mut whens: Vec<u64> = rows.values().map(|(_, when)| *when).collect();
+            let cut = whens.len() - ROWS_KEPT;
+            let (_, oldest_kept, _) = whens.select_nth_unstable(cut);
+            let oldest_kept = *oldest_kept;
             let shown: HashSet<&str> = visible.iter().map(String::as_str).collect();
-            rows.retain(|k, _| shown.contains(k.as_str()));
+            rows.retain(|k, (_, when)| *when >= oldest_kept || shown.contains(k.as_str()));
         }
     }
 }

@@ -164,6 +164,9 @@ fn workspace(app: &App, p: &Pal, a: &NodeArgs, sid: &str, kinds: Rc<HashMap<Stri
         if app.can_open_in() {
             let _ = app.kernel.slots.get(&crate::open_in::OPEN_IN).options();
         }
+        // The visible ids in order, not their count alone: a rename in place, or a file added
+        // as another goes, gives the tree's virtual rows a new version too.
+        let ids_ver = crate::files::view::visible_ids_version(&ws.tree, None);
         let tree_hash = {
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut expanded_xor = 0u64;
@@ -179,6 +182,7 @@ fn workspace(app: &App, p: &Pal, a: &NodeArgs, sid: &str, kinds: Rc<HashMap<Stri
                 kinds_xor ^= h.finish();
             }
             (
+                ids_ver,
                 ws.tree.visible_len(),
                 ws.known_files.len(),
                 ws.known_dirs.len(),

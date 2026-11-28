@@ -736,7 +736,7 @@ pub(crate) fn row_pointer_move(host: &mut dyn SwitcherHost, key: &str, ev: Point
         return tx.live_only();
     }
     tx.instant();
-    if let Some(id) = key.strip_prefix("session:") {
+    if let Some(id) = key.strip_prefix("session:").filter(|id| !id.contains(':')) {
         prefetch(host, id);
     }
 }
