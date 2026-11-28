@@ -3,7 +3,7 @@
 //! the timeline follows new content again once it lands.
 use std::collections::HashMap;
 
-use rune::{Anim, El, Icon, Tx, col, el, icon, row, spacer};
+use rune::{Anim, El, Icon, Live, Tx, col, el, icon, row, spacer};
 use rune_kit::ScrollBar;
 
 use crate::TimelineHost;
@@ -67,6 +67,38 @@ pub struct Ends {
     saved: HashMap<String, (String, f32)>,
     /// The place each timeline was last held at through a settle ([`held`]).
     held: std::cell::RefCell<HashMap<String, (String, f32)>>,
+    /// Each session's Jump to latest as drawn ([`Look`]), moved without a view.
+    looks: std::cell::RefCell<HashMap<String, Look>>,
+}
+
+/// Jump to latest's fade and rise for one session. Crossing the threshold moves these alone
+/// ([`far`]), so showing or hiding the button builds no view. A live offset moves on one curve
+/// whichever way it goes, so the rise is split over two layers: `rise_in` moves only as it
+/// shows (the in curve), `rise_out` only as it hides (the out curve); shown, they sum to 0,
+/// hidden, to the rise.
+#[derive(Clone)]
+struct Look {
+    fade: Live<f32>,
+    rise_in: Live<[f32; 2]>,
+    rise_out: Live<[f32; 2]>,
+}
+
+impl Look {
+    fn new(shown: bool, rise: f32) -> Self {
+        let look = Self { fade: Live::new(0.0), rise_in: Live::new([0.0; 2]), rise_out: Live::new([0.0; 2]) };
+        look.show(shown, rise);
+        look
+    }
+
+    /// Moves to shown or hidden, `rise` points below where it shows; one already there stays.
+    fn show(&self, shown: bool, rise: f32) {
+        self.fade.set(if shown { 1.0 } else { 0.0 });
+        if shown {
+            self.rise_in.set([0.0, -self.rise_out.get()[1]]);
+        } else {
+            self.rise_out.set([0.0, rise - self.rise_in.get()[1]]);
+        }
+    }
 }
 
 pub use opencode_ui::scroller::Place;
@@ -87,6 +119,7 @@ impl Ends {
         self.follow.remove(id);
         self.saved.remove(id);
         self.held.borrow_mut().remove(id);
+        self.looks.borrow_mut().remove(id);
         self.recall.forget(id);
     }
 
@@ -110,6 +143,7 @@ impl Ends {
         self.follow.retain(|id, _| kept(id));
         self.saved.retain(|id, _| kept(id));
         self.held.borrow_mut().retain(|id, _| kept(id));
+        self.looks.borrow_mut().retain(|id, _| kept(id));
         self.recall.retain(&kept);
     }
 
@@ -250,13 +284,30 @@ pub fn settle_held(tx: &mut Tx, held: Option<&(String, String, f32)>) {
     tx.scroll_key_to(row.clone(), *at);
 }
 
-/// Records whether session `id`'s timeline stands far enough up to show the button.
+/// How far below its place the button stands while hidden (`translate-y-1`); none under
+/// reduced motion.
+fn rise<S: TimelineHost>(s: &S) -> f32 {
+    if s.reduced_motion() { 0.0 } else { s.knobs().get(&crate::knobs::JUMP_RISE) }
+}
+
+/// Records whether session `id`'s timeline stands far enough up to show the button, and shows
+/// or hides it through its [`Look`]. That builds no view: what else reads `far` reads it at the
+/// next commit (the button's Tab stop and accessibility, [`over_scroll`]). Only a report that
+/// lands before `AtEnd(false)` and so stops the timeline following its end builds one, for
+/// the composer and disclosures that read [`Ends::at_end`].
 fn far<S: TimelineHost>(id: &str) -> impl Fn(&mut S, bool) -> bool + 'static {
     let id = id.to_owned();
     move |s: &mut S, far| {
-        let moved = s.ends().moves(&id, Event::Far(far));
-        if moved { s.ends_mut().set_far(&id, far); }
-        moved
+        if !s.ends().moves(&id, Event::Far(far)) {
+            return false;
+        }
+        let was_at_end = s.ends().at_end(&id);
+        s.ends_mut().set_far(&id, far);
+        let shown = s.ends().far(&id);
+        if let Some(look) = s.ends().looks.borrow().get(&id) {
+            look.show(shown, rise(s));
+        }
+        s.ends().at_end(&id) != was_at_end
     }
 }
 
@@ -336,16 +387,19 @@ pub fn over<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll: El, pills: Vec<El
 pub fn over_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, pills: Vec<El>, top: f32) -> El {
     let shown = s.ends().far(id);
     // Timeline knobs: 0.15 s in, 0.11 s out, rising 4 pt as it shows (`translate-y-1`).
-    let curve = crate::knobs::jump(s.knobs(), shown);
-    let rise = if shown || s.reduced_motion() { 0.0 } else { s.knobs().get(&crate::knobs::JUMP_RISE) };
+    let (enter, leave) = (crate::knobs::jump(s.knobs(), true), crate::knobs::jump(s.knobs(), false));
+    let look = s.ends().looks.borrow_mut().entry(id.to_owned()).or_insert_with(|| Look::new(shown, rise(s))).clone();
+    look.show(shown, rise(s));
     let target = format!("scroll-{id}");
     let session = id.to_owned();
     let mut button = face(p, s.knobs().get(&crate::knobs::CAPSULE_RADIUS))
-        .opacity(if shown { 1.0 } else { 0.0 })
-        .opacity_motion(curve)
-        .offset(0.0, rise)
-        .offset_motion(curve)
+        .live_opacity(look.fade.smooth_with(enter).rest_with(leave))
+        .live_offset(look.rise_out.smooth_with(leave))
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            // Hidden, or fading out, it does nothing (`inert`, `virtualizer.tsx:1171`).
+            if !s.ends().far(&session) {
+                return;
+            }
             // Instant snap under reduced motion (`virtualizer.tsx:1168`); keyboard activation
             // moves focus to the composer before this button becomes inert (`virtualizer.tsx:1171`).
             if s.reduced_motion() {
@@ -358,9 +412,13 @@ pub fn over_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, p
                 s.focus_composer(tx);
             }
         });
+    // Hidden when this view was built, it leaves the Tab order and the accessibility tree
+    // (`inert`). Not `El::inert`: shown again by its `Look` with no view between, an inert
+    // button would take no press. A drawn-out button takes no pointer press already.
     if !shown {
-        button = button.inert();
+        button = button.focusable(false).a11y_hidden();
     }
+    let button = el().key("jump-rise").live_offset(look.rise_in.smooth_with(enter)).child(button);
     // A pill's height whatever shows, so the 28 pt button sits where it does beside the 32 pt
     // capsule and doesn't move 2 pt when one comes or goes.
     let lane = row().key("activity-lane").w_full().max_w(crate::style::dock_w()).min_h(chip_height()).center_y();

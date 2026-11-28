@@ -6,7 +6,7 @@
 //! row showing under the viewport's top and how far above that top it starts, so what lands
 //! below it while you're away doesn't move what you were reading.
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rune::{El, Live};
@@ -72,8 +72,11 @@ impl Marks {
 
     pub fn row(&self, key: &str, el: El) -> El {
         let mut rows = self.rows.borrow_mut();
-        let live = rows.entry(key.to_owned()).or_insert_with(|| Live::new([0.0; 4]));
-        el.drawn_rect_into(live)
+        // A row drawn before keeps its handle; only a new one copies its key.
+        if let Some(live) = rows.get(key) {
+            return el.drawn_rect_into(live);
+        }
+        el.drawn_rect_into(rows.entry(key.to_owned()).or_insert_with(|| Live::new([0.0; 4])))
     }
 
     /// The keys of the rows the last drawn frame showed.
@@ -81,14 +84,19 @@ impl Marks {
         self.visible.borrow().clone()
     }
 
-    pub fn shown(&self, keys: impl Iterator<Item = String>) {
+    /// The rows the frame shows, `keys`, in order. The same rows as last time copy nothing.
+    pub fn shown<'a>(&self, keys: impl Iterator<Item = &'a str> + Clone) {
         let mut visible = self.visible.borrow_mut();
+        if visible.iter().map(String::as_str).eq(keys.clone()) {
+            return;
+        }
         visible.clear();
-        visible.extend(keys);
+        visible.extend(keys.map(str::to_owned));
         // Drop scrolled-off row rect handles in long sessions once the map grows large.
         let mut rows = self.rows.borrow_mut();
         if rows.len() > 256 {
-            rows.retain(|k, _| visible.iter().any(|v| v == k));
+            let shown: HashSet<&str> = visible.iter().map(String::as_str).collect();
+            rows.retain(|k, _| shown.contains(k.as_str()));
         }
     }
 }
