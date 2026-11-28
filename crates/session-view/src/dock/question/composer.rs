@@ -5,7 +5,7 @@
 use rune::{Anim, Color, El, Key, KeyEvent, Shadow, Spring, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
-use super::classic::{self, DESC, LABEL, MIN_H, PANE_GAP, QUESTION, advance, back, enter_field, feedback, progress, shortcut};
+use super::classic::{self, DESC, LABEL, MIN_H, PANE_GAP, QUESTION, advance, back, enter_field, progress, shortcut};
 use super::*;
 use crate::dock::{face_transition, flat};
 use crate::focus::FocusExt;
@@ -137,7 +137,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                 .label(label.clone())
                 .checked(picked)
                 .no_focus_ring()
-                .child(option_mark(p, multi, picked, d.keyboard))
+                .child(option_mark(p, multi, picked))
                 .child(
                     col()
                         .key("main")
@@ -147,7 +147,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
                         .child(text(label.clone()).key("label").dir(rune::Direction::Auto).font(LABEL).color(p.text).wrap_anywhere())
                         .children((!desc.is_empty()).then(|| text(desc.clone()).key("description").dir(rune::Direction::Auto).font(DESC).color(p.muted).wrap_anywhere())),
                 )
-                .children((i < 9).then(|| shortcut(p, i + 1, picked, d.keyboard)));
+                .children((i < 9).then(|| shortcut(p, i + 1, picked, true)));
             let row_el = if live {
                 row_el
                     .on_hover_change(move |s: &mut S, inside: bool, _tx: &mut Tx| {
@@ -310,8 +310,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
 /// Option row styling in composer mode (`question-answer-composer.css:50-137`): borderless,
 /// flat highlight on `layer-01` / `layer-02`, and adjacent picked rows round outer corners only.
 #[allow(clippy::too_many_arguments)]
-fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picked: bool, keyboard: bool, single_line: bool) -> El {
-    let ease = feedback(keyboard);
+fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picked: bool, _keyboard: bool, single_line: bool) -> El {
     let top_r = if picked && prev_picked { 0.0 } else { 6.0 };
     let bot_r = if picked && next_picked { 0.0 } else { 6.0 };
     let bg = match (picked, active) {
@@ -329,20 +328,23 @@ fn option_row(p: &Pal, picked: bool, active: bool, prev_picked: bool, next_picke
         .corners([top_r, top_r, bot_r, bot_r])
         .fill(bg)
         .motion(Spring::NONE)
-        .hover_motion(ease, ease);
+        .hover_motion(Anim::INSTANT, Anim::INSTANT);
     if single_line { r.center_y() } else { r.items_start() }
 }
 
 /// Unpicked option mark uses `bg-layer-01` in composer mode (`question-answer-composer.css:87-89`).
-fn option_mark(p: &Pal, multi: bool, picked: bool, keyboard: bool) -> El {
+/// Both states disable spring/fade transitions so the accent fill and inner dot always switch on
+/// the same frame without trailing behind selection changes.
+fn option_mark(p: &Pal, multi: bool, picked: bool) -> El {
     if picked {
-        return classic::mark(p, multi, true, keyboard);
+        return classic::mark(p, multi, true, true);
     }
     let b = el()
         .key("box")
         .size(16.0, 16.0)
         .center()
         .radius(if multi { 4.0 } else { 8.0 })
+        .motion(Spring::NONE)
         .fill(p.layer1)
         .box_shadow(Shadow { spread: 0.5, color: p.q.border_strong, inset: true, ..Shadow::default() });
     el().key("mark").size(16.0, 20.0).center().child(b)
