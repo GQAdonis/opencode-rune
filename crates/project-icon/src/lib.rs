@@ -459,15 +459,18 @@ impl Icons {
         })
     }
 
-    /// An image on Desktop's avatar surface (`project-avatar.css`): the avatar colour, its inset
-    /// ring, and the `<img>` over both, so an opaque image hides the ring. A lit finish's light
-    /// lies over the image.
+    /// An image on Desktop's avatar surface (`project-avatar.css`): the chosen avatar colour, its
+    /// inset ring, and the `<img>` over both, so an opaque image hides the ring. With no colour
+    /// chosen the image stands alone: gray `avatar-bg-gray` and its bright ring would show
+    /// through an icon's transparent margin as a halo. A lit finish's light lies over the image.
     fn picture(&self, pal: &Palette, img: &Image, variant: Option<usize>, size_pt: f32) -> El {
         let radius = size_pt * styles::RADIUS;
-        let (bg, border) = pal.avatars[variant.unwrap_or(8)];
+        let clear = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+        let (bg, border) = variant.map_or((clear, clear), |v| pal.avatars[v]);
         let pic = el().key("image").absolute(0.0, 0.0).size(size_pt, size_pt).radius(radius).pixels_fit(img.pixels(), SurfaceFit::Fill);
         let top = self.top(size_pt, true, border);
-        let tile = el().size(size_pt, size_pt).radius(radius).fill(bg);
+        let tile = el().size(size_pt, size_pt).radius(radius);
+        let tile = if variant.is_some() { tile.fill(bg) } else { tile };
         let tile = if self.finish().lit() { tile.child(pic).child(top) } else { tile.child(top).child(pic) };
         self.lift(pal, tile, size_pt)
     }

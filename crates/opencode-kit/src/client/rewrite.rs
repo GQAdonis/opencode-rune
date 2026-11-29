@@ -93,6 +93,31 @@ impl Server {
         self.rewrite_suffix(session, &current, &ordered, changed, replace, abort, progress)
     }
 
+    /// Puts a removed prompt back (the "Removed from queue" toast's Undo): `body` admitted under
+    /// `id`, then, if it was queued, moved back to index `at` among the queued prompts by
+    /// re-admitting the suffix behind it, as a reorder does. Once it's in, a failed move leaves
+    /// it last rather than out.
+    pub fn restore_queued(&self, session: &str, id: &str, body: &Value, at: usize, progress: &mut dyn FnMut(Progress)) -> Result<(), WireError> {
+        self.admit(session, id, body)?;
+        progress(Progress::Admitted);
+        if body["delivery"] != "queue" {
+            return Ok(());
+        }
+        let pending = self.inbox_items(session)?;
+        let queued: Vec<String> =
+            pending.iter().filter(|i| i["type"] == "user" && i["delivery"] == "queue").filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
+        // Delivered already, or already where it was.
+        let Some(now) = queued.iter().position(|q| q == id) else { return Ok(()) };
+        if at >= now {
+            return Ok(());
+        }
+        let mut order = queued;
+        let restored = order.remove(now);
+        order.insert(at, restored);
+        // In and kept even if the move fails: last in the queue beats lost.
+        self.rewrite_queue(session, Some(&order), None, &AtomicBool::new(false), progress).or(Ok(()))
+    }
+
     /// Moves queued prompt `id` ahead of the session's queued prompts — or immediately after the
     /// last still-queued item in `after` when an offline drain queued multiple queue-first prompts
     /// in order — by re-admitting the changed suffix against the server's live inbox.
@@ -237,6 +262,14 @@ fn with_delivery(admission: &Value, delivery: &str) -> Value {
     let mut body = admission.clone();
     body["delivery"] = delivery.into();
     body["resume"] = false.into();
+    body
+}
+
+/// The admission that puts back a queued prompt the server held as `payload`, as it was, with
+/// `delivery`.
+pub fn readmission(session: &str, payload: &Value, delivery: &str) -> Value {
+    let mut body = copy(session, &json!({ "payload": payload }));
+    body["delivery"] = delivery.into();
     body
 }
 
