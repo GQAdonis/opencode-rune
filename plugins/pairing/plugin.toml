@@ -1,9 +1,9 @@
 #:schema ../plugin.schema.json
 id = "pairing"
 name = "Pairing"
-version = "0.2.0"
+version = "0.3.0"
 contract = "1.0"
-description = "Settings > Pairing: pair another device with a QR code, remote access through the background service, and keep the screen active"
+description = "Settings > Pairing: pair another device with a QR code through remote access or an HTTPS address you already have, remote access through the background service, and keep the screen active"
 entry = "init.luau"
 app = "app.luau"
 
@@ -11,3 +11,6 @@ app = "app.luau"
 name = "keepScreenActive"
 scope = "global"
 
+[[stores]]
+name = "pairAddress"
+scope = "global"

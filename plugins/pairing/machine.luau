@@ -4,6 +4,14 @@
 -- follows every change of remote access in the same event. `issued` is the last attempt handed
 -- out; each request and timer carries its attempt, and a stale one changes nothing. `step`
 -- changes the state and returns the effects.
+--
+-- The page also pairs through an HTTPS address the user supplies (`address`, the field's own
+-- states), which Desktop's dialog has no option for: it follows `opencode pair --url`
+-- (`packages/cli/src/commands/handlers/pair.ts`). That path has dialog states of its own
+-- (`address-*`) that need only the local server: they never read or change remote access, and
+-- `settle` never sends them to setup.
+
+local address = require("./address")
 
 local machine = {}
 
@@ -47,13 +55,35 @@ export type Dialog =
     | { status: "ready", tunnel: string, code: string, url: string, expiresIn: number, loadedAt: number, refreshing: number? }
     | { status: "code-error", tunnel: string }
     | { status: "failed", tunnelFailed: boolean }
+    -- The supplied address path: asking the server for a code, showing it, failing to get one, and
+    -- no local server to ask.
+    | { status: "address-code", attempt: number, address: string, origin: string }
+    | { status: "address-ready", address: string, origin: string, code: string, url: string, expiresIn: number, loadedAt: number, refreshing: number? }
+    | { status: "address-error", address: string, origin: string }
+    | { status: "address-unavailable", address: string, origin: string }
 
-export type State = { issued: number, server: boolean, remote: Setting, screen: Setting, dialog: Dialog }
+-- The supplied address field: what was typed, and once submitted, refused with a reason or
+-- accepted as an address and its origin.
+export type Address =
+    { status: "empty" }
+    | { status: "edited", text: string }
+    | { status: "invalid", text: string, reason: address.Reason }
+    | { status: "accepted", text: string, address: string, origin: string }
+
+export type State = { issued: number, server: boolean, remote: Setting, screen: Setting, dialog: Dialog, address: Address }
 export type Event = { type: string, [string]: any }
 export type Effect = { type: string, [string]: any }
 
-function machine.create(server: boolean): State
-    return { issued = 0, server = server, remote = { status = "pending" }, screen = { status = "pending" }, dialog = { status = "closed" } }
+local function typed(text: string): Address
+    if text == "" then
+        return { status = "empty" }
+    end
+    return { status = "edited", text = text }
+end
+
+-- `text` is what the address field holds as the page starts: the remembered address.
+function machine.create(server: boolean, text: string?): State
+    return { issued = 0, server = server, remote = { status = "pending" }, screen = { status = "pending" }, dialog = { status = "closed" }, address = typed(text or "") }
 end
 
 local function nextAttempt(s: State): number
@@ -62,12 +92,16 @@ local function nextAttempt(s: State): number
 end
 
 local function attemptOf(d: any): number?
-    if d.status == "tunnel" or d.status == "code" then
+    if d.status == "tunnel" or d.status == "code" or d.status == "address-code" then
         return d.attempt
-    elseif d.status == "ready" then
+    elseif d.status == "ready" or d.status == "address-ready" then
         return d.refreshing
     end
     return nil
+end
+
+local function onAddressPath(d: any): boolean
+    return d.status == "address-code" or d.status == "address-ready" or d.status == "address-error" or d.status == "address-unavailable"
 end
 
 local function abortDialog(s: State, out: { Effect })
@@ -80,11 +114,20 @@ end
 local function toDialog(s: State, out: { Effect }, d: Dialog): { Effect }
     local cur = s.dialog :: any
     local nd = d :: any
-    if cur.status == nd.status and cur.tunnelFailed == nd.tunnelFailed and (cur.status == "closed" or cur.status == "unavailable" or cur.status == "turning-on" or cur.status == "failed") then
+    if cur.status == nd.status and cur.tunnelFailed == nd.tunnelFailed and (cur.status == "closed" or cur.status == "unavailable" or cur.status == "turning-on" or cur.status == "failed" or cur.status == "address-unavailable") then
         return out
     end
     abortDialog(s, out)
     s.dialog = d
+    return out
+end
+
+-- Asks the local server for a code for the supplied address. Nothing here touches remote access.
+local function startAddress(s: State, out: { Effect }, addr: string, origin: string): { Effect }
+    abortDialog(s, out)
+    local attempt = nextAttempt(s)
+    s.dialog = { status = "address-code", attempt = attempt, address = addr, origin = origin }
+    table.insert(out, { type = "fetch-code", attempt = attempt, timeout = machine.CODE_TIMEOUT })
     return out
 end
 
@@ -132,6 +175,16 @@ local function settle(s: State, out: { Effect }): { Effect }
     if d.status == "closed" then
         return out
     end
+    -- The supplied address needs only the local server: an app half that is pending or went away,
+    -- and remote access in any state, leave it where it is.
+    if onAddressPath(d) then
+        if not s.server and d.status ~= "address-unavailable" then
+            return toDialog(s, out, { status = "address-unavailable", address = d.address, origin = d.origin })
+        elseif s.server and d.status == "address-unavailable" then
+            return startAddress(s, out, d.address, d.origin)
+        end
+        return out
+    end
     -- Pending main is still starting; an app half that went away keeps pairing from turning on.
     if not s.server or r.status == "inactive" then
         return toDialog(s, out, { status = "unavailable" })
@@ -167,7 +220,7 @@ end
 
 local function remaining(s: State, now: number): number
     local d = s.dialog :: any
-    if d.status ~= "ready" then
+    if d.status ~= "ready" and d.status ~= "address-ready" then
         return 0
     end
     -- The clock can lag a fresh code by up to a second; a negative age would show one second too many.
@@ -184,12 +237,17 @@ end
 
 local function currentCode(s: State, attempt: number): boolean
     local d = s.dialog :: any
-    if d.status == "code" then
+    if d.status == "code" or d.status == "address-code" then
         return d.attempt == attempt
-    elseif d.status == "ready" then
+    elseif d.status == "ready" or d.status == "address-ready" then
         return d.refreshing == attempt
     end
     return false
+end
+
+-- A code shows, so the countdown ticks.
+function machine.showsCode(s: State): boolean
+    return s.dialog.status == "ready" or s.dialog.status == "address-ready"
 end
 
 local function tunnelOf(s: State): string
@@ -312,6 +370,32 @@ function machine.step(s: State, e: Event): { Effect }
         return settle(s, out)
     elseif t == "dialog.closed" then
         return toDialog(s, {}, { status = "closed" })
+    elseif t == "address.changed" then
+        local cur = s.address :: any
+        if cur.status ~= "empty" and cur.text == e.text then
+            return {}
+        end
+        s.address = typed(e.text)
+        return {}
+    elseif t == "address.submitted" then
+        local text: string = e.text
+        local parsed = address.parse(text) :: any
+        if parsed.status == "refused" then
+            s.address = { status = "invalid", text = text, reason = parsed.reason }
+            return {}
+        end
+        s.address = { status = "accepted", text = text, address = parsed.address, origin = parsed.origin }
+        local out: { Effect } = { { type = "store-address", address = parsed.address } }
+        if d.status ~= "closed" then
+            return out
+        end
+        table.insert(out, { type = "open-dialog" })
+        -- Not through `dialog.opened`: this path never goes through remote access.
+        if not s.server then
+            s.dialog = { status = "address-unavailable", address = parsed.address, origin = parsed.origin }
+            return out
+        end
+        return startAddress(s, out, parsed.address, parsed.origin)
     elseif t == "retry" then
         if d.status ~= "failed" then
             return {}
@@ -353,6 +437,16 @@ function machine.step(s: State, e: Event): { Effect }
         if not currentCode(s, e.attempt) then
             return {}
         end
+        if d.status == "address-code" or d.status == "address-ready" then
+            -- The link takes the origin, as the CLI's `new URL("/auth/connect/" + code, url)`
+            -- (`packages/cli/src/commands/handlers/pair.ts`); the address keeps its path for the QR code.
+            if t == "code.failed" then
+                s.dialog = { status = "address-error", address = d.address, origin = d.origin }
+            else
+                s.dialog = { status = "address-ready", address = d.address, origin = d.origin, code = e.code, url = `{d.origin}/auth/connect/{e.code}`, expiresIn = e.expiresIn, loadedAt = e.now, refreshing = nil }
+            end
+            return { { type = "abort", attempt = e.attempt } }
+        end
         local tunnel = tunnelOf(s)
         if t == "code.failed" then
             s.dialog = { status = "code-error", tunnel = tunnel }
@@ -366,13 +460,15 @@ function machine.step(s: State, e: Event): { Effect }
             local a = nextAttempt(s)
             s.dialog = { status = "code", attempt = a, tunnel = d.tunnel }
             return { { type = "fetch-code", attempt = a, timeout = machine.CODE_TIMEOUT } }
-        elseif d.status == "ready" and d.refreshing == nil then
+        elseif d.status == "address-error" then
+            return startAddress(s, {}, d.address, d.origin)
+        elseif (d.status == "ready" or d.status == "address-ready") and d.refreshing == nil then
             return refresh(s)
         end
         return {}
     elseif t == "tick" then
         -- Codes are single-use, so the link is replaced as soon as the server forgets the code.
-        if d.status == "ready" and d.refreshing == nil and remaining(s, e.now) == 0 then
+        if (d.status == "ready" or d.status == "address-ready") and d.refreshing == nil and remaining(s, e.now) == 0 then
             return refresh(s)
         end
         return {}
@@ -384,6 +480,7 @@ end
 function machine.page(s: State)
     local r = s.remote :: any
     local c = s.screen :: any
+    local a = s.address :: any
     local mainActive = r.status ~= "pending" and r.status ~= "inactive"
     local function checked(set: any): boolean
         return ((set.status == "changing" or set.status == "ready") and set.enabled) or (set.status == "failed" and set.previous == true)
@@ -400,6 +497,11 @@ function machine.page(s: State)
         screenDisabled = c.status ~= "ready" and c.status ~= "failed",
         screenError = c.status == "failed",
         unavailable = r.status == "inactive" or not s.server,
+        -- The supplied address row needs only the local server; an empty or refused address is
+        -- still submitted, so pressing it says why.
+        addressDisabled = not s.server,
+        addressInvalid = a.status == "invalid",
+        addressReason = if a.status == "invalid" then `address.error.{a.reason}` else nil,
     }
 end
 

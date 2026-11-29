@@ -5,6 +5,8 @@
 -- machine's server to advertise its tunnel, then shows a code from it (`POST /api/pair`) as a QR
 -- code and a link, replaced as it expires. Remote access and the display setting go through the
 -- app half (`app.luau`) and its `pairing` contract; codes come from the local server itself.
+-- Pair with an address pairs through an HTTPS address the user already has instead, as
+-- `opencode pair --url` does; Desktop has no such option (see `addressRow`).
 
 local plugin = require("@opencode/plugin")
 local ui = require("@opencode/ui")
@@ -39,8 +41,14 @@ return plugin.defineWindow(function(ctx)
     local System = ctx:GetService("System")
     local Qr = ctx:GetService("Qr")
     local Contracts = ctx:GetService("Contracts")
+    local Store = ctx:GetService("Store")
     local live = Contracts:Use("pairing")
     local rev = ctx:CreateSignal()
+    -- The last supplied address that was accepted, offered in the field again. Both halves share
+    -- the store, so the window half keeps it itself.
+    local savedAddress = Store:Value("pairAddress", "" :: any)
+    local remembered = savedAddress:Get()
+    local addressEditor = ctx:CreateEditor(if type(remembered) == "string" then remembered else "")
 
     local function api(): any
         if live:State() ~= "active" then
@@ -125,6 +133,8 @@ return plugin.defineWindow(function(ctx)
             calls[attempt] = nil
         elseif t == "open-dialog" then
             Dialog:Open("pair")
+        elseif t == "store-address" then
+            savedAddress:Set(effect.address)
         elseif t == "wait" then
             timer(attempt, effect.delay, { type = "wait.ended", kind = effect.kind, attempt = attempt })
         elseif t == "read-remote" then
@@ -177,7 +187,7 @@ return plugin.defineWindow(function(ctx)
 
     -- The countdown is the dialog's only clock: it ticks while a code shows.
     local function clock()
-        local ready = state ~= nil and state.dialog.status == "ready"
+        local ready = state ~= nil and machine.showsCode(state)
         if ready and not ticker then
             ticker = task.spawn(function()
                 while true do
@@ -261,7 +271,7 @@ return plugin.defineWindow(function(ctx)
         if state then
             return
         end
-        state = machine.create(true)
+        state = machine.create(true, addressEditor:Text())
         follow()
         rev:Fire()
     end
@@ -271,9 +281,15 @@ return plugin.defineWindow(function(ctx)
         collect()
         rev:Fire()
     end)
+    addressEditor.Changed:Connect(function(text)
+        dispatch({ type = "address.changed", text = text })
+    end)
+    addressEditor.Submitted:Connect(function(text)
+        dispatch({ type = "address.submitted", text = text })
+    end)
 
     local function version(): string
-        return `{live:Generation()}|{rev:Version()}`
+        return `{live:Generation()}|{rev:Version()}|{addressEditor:Version()}`
     end
 
     local function pairRow(v: View, disabled: boolean): UiNode
@@ -291,13 +307,37 @@ return plugin.defineWindow(function(ctx)
         )
     end
 
+    -- Pairing through an HTTPS address the user already has (Tailscale Serve, a reverse proxy),
+    -- without the remote access tunnel (issue anomalyco/opencode-rune#1565). Desktop's dialog has
+    -- no address option (`packages/gui-plugins/src/pairing/page.tsx`, `machine.ts`); this follows
+    -- the CLI's `opencode pair --url` (`packages/cli/src/commands/handlers/pair.ts`, its address
+    -- rule `parseServerURL` in `packages/cli/src/services/service-urls.ts`, HTTPS only here). It is a
+    -- row of its own because opening the Pair a device dialog turns remote access on.
+    local function addressRow(v: View, disabled: boolean, invalid: boolean): UiNode
+        return ui.settingsRow(
+            { id = "pairing-address", title = I18n:T("address.title"), description = I18n:T("address.description") },
+            ui.row({ gap = 8, align = "center" }, {
+                ui.field({ key = "pairing-address-field", editor = addressEditor, placeholder = I18n:T("address.placeholder"), invalid = invalid, disabled = disabled, w = 240, dir = "ltr" }),
+                ui.button({
+                    key = "settings-pair-address",
+                    text = I18n:T("address.open"),
+                    variant = "neutral",
+                    disabled = disabled,
+                    onPress = v:Handler(function()
+                        dispatch({ type = "address.submitted", text = addressEditor:Text() })
+                    end),
+                }),
+            })
+        )
+    end
+
     local function page(v: View): UiNode?
         -- The page's state starts on its first draw, which already shows it as the app half's
         -- first answers leave it: remote access reading, the display setting known.
         local s = state
         if not s then
             task.delay(0, ensure)
-            local starting = machine.create(true)
+            local starting = machine.create(true, addressEditor:Text())
             if live:State() == "active" then
                 starting.remote = { status = "loading", attempt = 0, waiting = false, failures = 0 }
                 -- The app half answers the display setting at once.
@@ -306,7 +346,7 @@ return plugin.defineWindow(function(ctx)
             s = starting
         end
         local view = machine.page(s :: machine.State)
-        local rows = { pairRow(v, view.pairDisabled) }
+        local rows = { pairRow(v, view.pairDisabled), addressRow(v, view.addressDisabled, view.addressInvalid) }
         if view.mainActive then
             table.insert(rows, ui.settingsRow(
                 { id = "settings-remote-access", title = I18n:T("remote.title"), description = I18n:T("remote.description") },
@@ -334,6 +374,9 @@ return plugin.defineWindow(function(ctx)
             ))
         end
         local section: { UiNode } = { ui.settingsList({ key = "pairing-list" }, rows) }
+        if view.addressReason then
+            table.insert(section, ui.text(I18n:T(view.addressReason), ALERT))
+        end
         if view.remoteError then
             table.insert(section, ui.text(I18n:T("remote.error"), ALERT))
         end
@@ -380,13 +423,16 @@ return plugin.defineWindow(function(ctx)
             end) })
         end
         local body: { UiNode } = {}
-        local url = if d.status == "ready" then d.url else nil
+        local showsCode = d.status == "ready" or d.status == "address-ready"
+        local url = if showsCode then d.url else nil
         local copyView = copy.view(copyState, url)
-        if d.status == "ready" then
-            -- The QR code carries the remote address as `opencode pair --remote` prints it,
-            -- {"code","urls"} JSON, which the app's scanner reads. Scanners expect dark modules on
-            -- a light quiet zone, so the code keeps black on white in every theme (`page.tsx`).
-            local qr = Qr:Encode(`\{"code":"{d.code}","urls":["{d.tunnel}"]\}`)
+        if showsCode then
+            -- The QR code carries the remote address as `opencode pair --remote` prints it, or the
+            -- supplied one as `opencode pair --url` does, {"code","urls"} JSON, which the app's
+            -- scanner reads. Scanners expect dark modules on a light quiet zone, so the code keeps
+            -- black on white in every theme (`page.tsx`).
+            local reachable = if d.status == "ready" then d.tunnel else d.address
+            local qr = Qr:Encode(`\{"code":"{d.code}","urls":["{reachable}"]\}`)
             table.insert(body, frame({ fill = "bg-base", role = "img", label = I18n:T("qr") }, {
                 ui.box({ w = 320, h = 320, fill = ui.hex("#ffffff") }, {
                     ui.icon(qr.icon, { size = 320, color = ui.hex("#000000") }),
@@ -405,9 +451,10 @@ return plugin.defineWindow(function(ctx)
                     end) }),
                 }),
             }))
-        elseif d.status == "code" or d.status == "turning-on" or d.status == "tunnel" then
+        elseif d.status == "code" or d.status == "address-code" or d.status == "turning-on" or d.status == "tunnel" then
             local inner: { UiNode } = { ui.loader({ size = 20 }) }
-            if d.status ~= "code" then
+            -- Only the tunnel sets up remote access; a code for a supplied address shows the loader alone.
+            if d.status == "turning-on" or d.status == "tunnel" then
                 table.insert(inner, ui.text(I18n:T("setup.title"), { size = 13, weight = "medium", lineHeight = 16, color = "text-chrome", textAlign = "center", wrap = true }))
                 table.insert(inner, ui.text(I18n:T("setup.description"), { size = 12, weight = "regular", lineHeight = 16, color = "text-muted", textAlign = "center", wrap = true }))
             end
@@ -419,7 +466,7 @@ return plugin.defineWindow(function(ctx)
                     dispatch({ type = "retry" })
                 end) }),
             }))
-        elseif d.status == "code-error" then
+        elseif d.status == "code-error" or d.status == "address-error" then
             -- A failed code fetch hides the link, so the way to try again stays next to the error.
             table.insert(body, ui.col({ w = "full", gap = 4, align = "center" }, { ui.text(I18n:T("error"), ALERT_CENTER), refresh(false) }))
         else
@@ -461,6 +508,7 @@ return plugin.defineWindow(function(ctx)
             { id = "pairing", title = I18n:T("title"), keywords = "pair device qr phone remote" },
             { id = "settings-remote-access", title = I18n:T("remote.title"), description = I18n:T("remote.description"), keywords = "internet tunnel opentunnel" },
             { id = "settings-keep-screen-active", title = I18n:T("screenActive.title"), description = I18n:T("screenActive.description"), keywords = "display sleep awake local" },
+            { id = "pairing-address", title = I18n:T("address.title"), description = I18n:T("address.description"), keywords = "tailscale serve https address url proxy" },
         },
         render = function(v)
             return v:Memo("page", version(), function()
